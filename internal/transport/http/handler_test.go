@@ -1,0 +1,227 @@
+package httphandler_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"wallet/internal/domain"
+	transporthttp "wallet/internal/transport/http"
+)
+
+type fakeService struct {
+	performFn func(ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64) (int64, error)
+	getFn     func(ctx context.Context, id uuid.UUID) (int64, error)
+}
+
+func (f *fakeService) PerformOperation(
+	ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64,
+) (int64, error) {
+	return f.performFn(ctx, id, op, amount)
+}
+
+func (f *fakeService) GetBalance(ctx context.Context, id uuid.UUID) (int64, error) {
+	return f.getFn(ctx, id)
+}
+
+func newTestServer(t *testing.T, svc transporthttp.WalletService) *httptest.Server {
+	t.Helper()
+	handler := transporthttp.NewHandler(svc)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router, err := transporthttp.NewRouter(handler, log, 5*time.Second)
+	require.NoError(t, err)
+	return httptest.NewServer(router)
+}
+
+func TestPerformOperation(t *testing.T) {
+	walletID := uuid.New()
+
+	tests := []struct {
+		name       string
+		body       string
+		serviceErr error
+		serviceVal int64
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "deposit success",
+			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":500}`, walletID),
+			serviceVal: 1500,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "insufficient funds",
+			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"WITHDRAW","amount":10000}`, walletID),
+			serviceErr: domain.ErrInsufficientFunds,
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "INSUFFICIENT_FUNDS",
+		},
+		{
+			name:       "wallet not found",
+			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"WITHDRAW","amount":100}`, walletID),
+			serviceErr: domain.ErrWalletNotFound,
+			wantStatus: http.StatusNotFound,
+			wantCode:   "WALLET_NOT_FOUND",
+		},
+		{
+			name:       "invalid amount rejected by validator",
+			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":0}`, walletID),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "invalid operation type rejected by validator",
+			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"TRANSFER","amount":100}`, walletID),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "invalid uuid rejected by validator",
+			body:       `{"walletId":"not-a-uuid","operationType":"DEPOSIT","amount":100}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "malformed json rejected",
+			body:       `{not json`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "missing required field rejected",
+			body:       fmt.Sprintf(`{"walletId":"%s","amount":100}`, walletID),
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &fakeService{
+				performFn: func(_ context.Context, _ uuid.UUID, _ domain.OperationType, _ int64) (int64, error) {
+					return tt.serviceVal, tt.serviceErr
+				},
+			}
+			srv := newTestServer(t, svc)
+			defer srv.Close()
+
+			resp, err := srv.Client().Post(
+				srv.URL+"/api/v1/wallet",
+				"application/json",
+				bytes.NewBufferString(tt.body),
+			)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			require.Equal(t, tt.wantStatus, resp.StatusCode)
+
+			if tt.wantCode != "" {
+				var body map[string]any
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+				require.Equal(t, tt.wantCode, body["code"])
+			}
+		})
+	}
+}
+
+func TestGetWallet(t *testing.T) {
+	walletID := uuid.New()
+
+	t.Run("success", func(t *testing.T) {
+		svc := &fakeService{
+			getFn: func(_ context.Context, id uuid.UUID) (int64, error) {
+				require.Equal(t, walletID, id)
+				return 2500, nil
+			},
+		}
+		srv := newTestServer(t, svc)
+		defer srv.Close()
+
+		resp, err := srv.Client().Get(srv.URL + "/api/v1/wallets/" + walletID.String())
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		require.InDelta(t, float64(2500), body["balance"], 0)
+		require.Equal(t, walletID.String(), body["walletId"])
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		svc := &fakeService{
+			getFn: func(_ context.Context, _ uuid.UUID) (int64, error) {
+				return 0, domain.ErrWalletNotFound
+			},
+		}
+		srv := newTestServer(t, svc)
+		defer srv.Close()
+
+		resp, err := srv.Client().Get(srv.URL + "/api/v1/wallets/" + walletID.String())
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		require.Equal(t, "WALLET_NOT_FOUND", body["code"])
+	})
+
+	t.Run("invalid uuid in path", func(t *testing.T) {
+		svc := &fakeService{}
+		srv := newTestServer(t, svc)
+		defer srv.Close()
+
+		resp, err := srv.Client().Get(srv.URL + "/api/v1/wallets/not-a-uuid")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	})
+}
+
+func TestRequestIDPropagation(t *testing.T) {
+	svc := &fakeService{
+		getFn: func(_ context.Context, _ uuid.UUID) (int64, error) {
+			return 100, nil
+		},
+	}
+	srv := newTestServer(t, svc)
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/wallets/"+uuid.NewString(), nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Request-Id", "custom-id-123")
+
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "custom-id-123", resp.Header.Get("X-Request-Id"))
+}
+
+func TestRequestIDGenerated(t *testing.T) {
+	svc := &fakeService{
+		getFn: func(_ context.Context, _ uuid.UUID) (int64, error) {
+			return 100, nil
+		},
+	}
+	srv := newTestServer(t, svc)
+	defer srv.Close()
+
+	resp, err := srv.Client().Get(srv.URL + "/api/v1/wallets/" + uuid.NewString())
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.NotEmpty(t, resp.Header.Get("X-Request-Id"),
+		"server must generate X-Request-Id when client did not provide one")
+}
