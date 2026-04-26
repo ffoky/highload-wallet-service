@@ -3,20 +3,17 @@ package httphandler
 import (
 	"context"
 	"errors"
-
-	"github.com/google/uuid"
+	"fmt"
 
 	"wallet/internal/domain"
 	"wallet/internal/transport/http/openapi"
 )
 
-//go:generate mockgen -source=handler.go -destination=mocks/wallet_service_mock.go -package=mocks
-
-type WalletService interface {
-	PerformOperation(ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64) (int64, error)
-	PerformOperationIdempotent(ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64, key uuid.UUID) (int64, error)
-	GetBalance(ctx context.Context, id uuid.UUID) (int64, error)
-}
+const (
+	errCodeInvalidRequest    = "INVALID_REQUEST"
+	errCodeWalletNotFound    = "WALLET_NOT_FOUND"
+	errCodeInsufficientFunds = "INSUFFICIENT_FUNDS"
+)
 
 type Handler struct {
 	service WalletService
@@ -34,10 +31,8 @@ func (h *Handler) PerformOperation(
 ) (openapi.PerformOperationResponseObject, error) {
 	idempotencyHeader := req.Params.IdempotencyKey
 
-	var (
-		balance int64
-		err     error
-	)
+	var balance int64
+	var err error
 
 	if idempotencyHeader != nil {
 		key := *idempotencyHeader
@@ -73,7 +68,15 @@ func (h *Handler) GetWallet(
 ) (openapi.GetWalletResponseObject, error) {
 	balance, err := h.service.GetBalance(ctx, req.WalletId)
 	if err != nil {
-		return mapGetError(err), nil
+		if errors.Is(err, domain.ErrWalletNotFound) {
+			return openapi.GetWallet404JSONResponse{
+				NotFoundJSONResponse: openapi.NotFoundJSONResponse{
+					Code:    "WALLET_NOT_FOUND",
+					Message: "wallet not found",
+				},
+			}, nil
+		}
+		return nil, fmt.Errorf("handler get balance :%w", err)
 	}
 
 	return openapi.GetWallet200JSONResponse{
@@ -87,44 +90,25 @@ func mapOperationError(err error) (openapi.PerformOperationResponseObject, error
 	case errors.Is(err, domain.ErrInvalidAmount), errors.Is(err, domain.ErrInvalidOperation):
 		return openapi.PerformOperation400JSONResponse{
 			BadRequestJSONResponse: openapi.BadRequestJSONResponse{
-				Code:    "INVALID_REQUEST",
+				Code:    errCodeInvalidRequest,
 				Message: err.Error(),
 			},
 		}, nil
 	case errors.Is(err, domain.ErrWalletNotFound):
 		return openapi.PerformOperation404JSONResponse{
 			NotFoundJSONResponse: openapi.NotFoundJSONResponse{
-				Code:    "WALLET_NOT_FOUND",
+				Code:    errCodeWalletNotFound,
 				Message: "wallet not found",
 			},
 		}, nil
 	case errors.Is(err, domain.ErrInsufficientFunds):
 		return openapi.PerformOperation422JSONResponse{
 			UnprocessableEntityJSONResponse: openapi.UnprocessableEntityJSONResponse{
-				Code:    "INSUFFICIENT_FUNDS",
+				Code:    errCodeInsufficientFunds,
 				Message: "insufficient funds",
 			},
 		}, nil
 	default:
 		return nil, err
-	}
-}
-
-func mapGetError(err error) openapi.GetWalletResponseObject {
-	switch {
-	case errors.Is(err, domain.ErrWalletNotFound):
-		return openapi.GetWallet404JSONResponse{
-			NotFoundJSONResponse: openapi.NotFoundJSONResponse{
-				Code:    "WALLET_NOT_FOUND",
-				Message: "wallet not found",
-			},
-		}
-	default:
-		return openapi.GetWallet400JSONResponse{
-			BadRequestJSONResponse: openapi.BadRequestJSONResponse{
-				Code:    "INTERNAL_ERROR",
-				Message: "internal error",
-			},
-		}
 	}
 }
