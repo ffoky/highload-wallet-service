@@ -1,38 +1,89 @@
-# Highload-wallet-service 
+# Highload Wallet Service
 
-Highload севрис для для работы с кошельком.
+Сервис управления балансом кошельков с поддержкой высокой конкурентной нагрузки.
+
+**Стек:** Go 1.26, PostgreSQL 18, Docker, docker-compose
 
 ## Запуск
+
 1.Создать config.env из .env.example(скрыл его, так как env нельзя пушить в репо)
 ```shell
 make config
 ```
 
-2. Запустить docker-compose
+2. Поднять сервис
 ```shell
 make up
 ```
 
+## API
+POST /api/v1/wallet
+{
+"walletId": "UUID",
+"operationType": "DEPOSIT" | "WITHDRAW",
+"amount": 1000
+}
+GET /api/v1/wallets/{walletId}
 
-## С какими проблемами столкнулся?
-При тестировании 1000 RPS на один кошелёк 1000 запросов упираются в одну строку в БД в таблице wallets.
-Postgres берёт row-level exlusive lock, то есть эксклюзивную блокировку на строку, из-за которой все остальные транзакции встают в очередь.
-Это я увидел из результатов нагрузочных тестов.
-![img.png](/loadtest/results/img.png)
+Добавил `Idempotency-Key: UUID`: повторный запрос с тем же ключом
+вернёт кэш-ответ без повторного изменения баланса,что полезно при сбоях.
 
-Можно проверить через 
+## Тесты
+
 ```shell
-make loadtest
+make test       
+make loadtest   # нагрузочные тесты
 ```
 
-При этом при такой же распределенной нагрузке на несколько кошельков всё работает.
+## С какими проблемами столкнулся
+
+При 1000 RPS на один кошелёк все запросы упираются в одну строку в таблице `wallets`.
+Postgres берёт row-level exclusive lock, то есть эксклюзивную блокировку строки,
+из-за которой остальные транзакции встают в очередь.
+
+Через диагностику `pg_stat_activity` заметил,что:
+[PG_ACTIVITY] active/Lock/transactionid=46  ← 46 из 50 коннектов ждут row-lock
+[POOL] total=50 acquired=50 idle=0          ← пул полностью исчерпан
+
+![Результаты нагрузочного тестирования](/loadtest/results/img.png)
+
+### Результаты
+
+| Сценарий                       | RPS  | p50   | p99   | 5xx |
+|-------------------------------|------|-------|-------|-----|
+| Single wallet, 100 RPS        | 100  | 6ms   | 20ms  | 0   |
+| Single wallet, 1000 RPS       | ~261 | 9.4s  | 10s   | 5%  |
+| Distributed, 100 wallets      | 1000 | 8ms   | 17ms  | 0   |
+| Idempotency key, 200 RPS      | 200  | 5ms   | 9ms   | 0   |
 
 ## Неработающие решения
 
-1.Увеличение инстансов не поможет потому что один кошелёк будет на одном инстансе и проблема останется, шардирование тут тоже не подойдёт
-2.Kafka нет в стеке и она тут не поможет, потому что по ТЗ, как я понял нужно синхронное общение
+**Больше инстансов приложения** не помогут. Один кошелёк живёт в одной строке
+одной БД. Три инстанса только увеличат очередь за тем же row-lock.
 
-## Варианты решения проблемы
-1.Append-only лог операций: у нас будут только insert'ы в БД
-2.Каждому такому кошельку будет выделен actor/go-worker in memory операции сериализуются на уровне приложения, батчем сбрасываются в БД
-3. 1 и 2 вместе
+**Read replicas** не помогут. Все DEPOSIT/WITHDRAW это write-операции,
+они идут только в master. Реплики разгружают только reads.
+
+**Kafka** меняет синхронный контракт API на асинхронный. Как я понял, по ТЗ нужна синхронная семантика и в стеке нет Kafka.
+
+## Варианты решения 
+
+Источники которые изучил при исследовании проблемы:
+- [How to handle hot rows](https://biweekly-engineering.beehiiv.com/p/high-throughput-systems-how-to-handle-hot-rows-biweekly-engineering-episode-39-f057) - эта статья особенно понравилась
+- [Append-only event tables](https://cursa.app/en/page/modeling-append-only-event-tables-in-postgresql)
+- [Reduce lock contention](https://oneuptime.com/blog/post/2026-01-25-reduce-lock-contention-postgresql/view)
+- [Row Level Locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
+- [Idemp keys](https://brandur.org/idempotency-keys)
+**Реализованные подходы:**
+
+1. **Append-only db**: операции пишутся как INSERT,
+   без UPDATE. 
+
+2. **Single-writer actor per wallet**: каждому горячему кошельку выделяется
+   отдельная горутина-актор. In memory, обработка через канал,
+   в БД операции сбрасываются батчами.
+
+3. **Комбинация 1 и 2**: actor держит баланс в памяти, пишет в append-only
+   бд батчами, обновляет `wallets` для быстрого чтения.
+
+Результаты в ветке `feature/1000-real-RPS`.
