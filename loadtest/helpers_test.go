@@ -196,3 +196,20 @@ func startPoolMonitor(t *testing.T, pool *pgxpool.Pool, stop <-chan struct{}) {
 		}
 	}()
 }
+
+func buildIdempotentTarget(baseURL string, walletID uuid.UUID, op string, amount int64, key uuid.UUID) vegeta.Target {
+	body, _ := json.Marshal(map[string]any{
+		"walletId":      walletID,
+		"operationType": op,
+		"amount":        amount,
+	})
+	return vegeta.Target{
+		Method: http.MethodPost,
+		URL:    baseURL + "/api/v1/wallet",
+		Body:   body,
+		Header: http.Header{
+			"Content-Type":    []string{"application/json"},
+			"Idempotency-Key": []string{key.String()},
+		},
+	}
+}

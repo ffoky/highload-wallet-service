@@ -12,6 +12,14 @@ paths:
     post:
       summary: Выполнить операцию над кошельком
       operationId: performOperation
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: UUID для идемпотентности. Повторный запрос с тем же ключом вернёт кэшированный ответ.
       requestBody:
         required: true
         content:
@@ -59,11 +67,11 @@ components:
   schemas:
     OperationType:
       type: string
-      enum: [DEPOSIT, WITHDRAW]
+      enum: [ DEPOSIT, WITHDRAW ]
 
     OperationRequest:
       type: object
-      required: [walletId, operationType, amount]
+      required: [ walletId, operationType, amount ]
       properties:
         walletId:
           type: string
@@ -77,7 +85,7 @@ components:
 
     WalletResponse:
       type: object
-      required: [walletId, balance]
+      required: [ walletId, balance ]
       properties:
         walletId:
           type: string
@@ -88,7 +96,7 @@ components:
 
     ErrorResponse:
       type: object
-      required: [code, message]
+      required: [ code, message ]
       properties:
         code:
           type: string

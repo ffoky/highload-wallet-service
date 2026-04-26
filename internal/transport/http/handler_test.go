@@ -2,7 +2,6 @@ package httphandler_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,25 +13,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"wallet/internal/domain"
 	transporthttp "wallet/internal/transport/http"
+	"wallet/internal/transport/http/mocks"
 )
-
-type fakeService struct {
-	performFn func(ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64) (int64, error)
-	getFn     func(ctx context.Context, id uuid.UUID) (int64, error)
-}
-
-func (f *fakeService) PerformOperation(
-	ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64,
-) (int64, error) {
-	return f.performFn(ctx, id, op, amount)
-}
-
-func (f *fakeService) GetBalance(ctx context.Context, id uuid.UUID) (int64, error) {
-	return f.getFn(ctx, id)
-}
 
 func newTestServer(t *testing.T, svc transporthttp.WalletService) *httptest.Server {
 	t.Helper()
@@ -49,65 +35,77 @@ func TestPerformOperation(t *testing.T) {
 	tests := []struct {
 		name       string
 		body       string
-		serviceErr error
-		serviceVal int64
+		setupMock  func(m *mocks.MockWalletService)
 		wantStatus int
 		wantCode   string
 	}{
 		{
-			name:       "deposit success",
-			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":500}`, walletID),
-			serviceVal: 1500,
+			name: "deposit success",
+			body: fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":500}`, walletID),
+			setupMock: func(m *mocks.MockWalletService) {
+				m.EXPECT().PerformOperation(gomock.Any(), walletID, domain.OperationDeposit, int64(500)).
+					Return(int64(1500), nil)
+			},
 			wantStatus: http.StatusOK,
 		},
 		{
-			name:       "insufficient funds",
-			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"WITHDRAW","amount":10000}`, walletID),
-			serviceErr: domain.ErrInsufficientFunds,
+			name: "insufficient funds",
+			body: fmt.Sprintf(`{"walletId":"%s","operationType":"WITHDRAW","amount":10000}`, walletID),
+			setupMock: func(m *mocks.MockWalletService) {
+				m.EXPECT().PerformOperation(gomock.Any(), walletID, domain.OperationWithdraw, int64(10000)).
+					Return(int64(0), domain.ErrInsufficientFunds)
+			},
 			wantStatus: http.StatusUnprocessableEntity,
 			wantCode:   "INSUFFICIENT_FUNDS",
 		},
 		{
-			name:       "wallet not found",
-			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"WITHDRAW","amount":100}`, walletID),
-			serviceErr: domain.ErrWalletNotFound,
+			name: "wallet not found",
+			body: fmt.Sprintf(`{"walletId":"%s","operationType":"WITHDRAW","amount":100}`, walletID),
+			setupMock: func(m *mocks.MockWalletService) {
+				m.EXPECT().PerformOperation(gomock.Any(), walletID, domain.OperationWithdraw, int64(100)).
+					Return(int64(0), domain.ErrWalletNotFound)
+			},
 			wantStatus: http.StatusNotFound,
 			wantCode:   "WALLET_NOT_FOUND",
 		},
 		{
 			name:       "invalid amount rejected by validator",
 			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":0}`, walletID),
+			setupMock:  func(_ *mocks.MockWalletService) {},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "invalid operation type rejected by validator",
 			body:       fmt.Sprintf(`{"walletId":"%s","operationType":"TRANSFER","amount":100}`, walletID),
+			setupMock:  func(_ *mocks.MockWalletService) {},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "invalid uuid rejected by validator",
 			body:       `{"walletId":"not-a-uuid","operationType":"DEPOSIT","amount":100}`,
+			setupMock:  func(_ *mocks.MockWalletService) {},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "malformed json rejected",
 			body:       `{not json`,
+			setupMock:  func(_ *mocks.MockWalletService) {},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "missing required field rejected",
 			body:       fmt.Sprintf(`{"walletId":"%s","amount":100}`, walletID),
+			setupMock:  func(_ *mocks.MockWalletService) {},
 			wantStatus: http.StatusBadRequest,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &fakeService{
-				performFn: func(_ context.Context, _ uuid.UUID, _ domain.OperationType, _ int64) (int64, error) {
-					return tt.serviceVal, tt.serviceErr
-				},
-			}
+			ctrl := gomock.NewController(t)
+			svc := mocks.NewMockWalletService(ctrl)
+			tt.setupMock(svc)
+
 			srv := newTestServer(t, svc)
 			defer srv.Close()
 
@@ -130,16 +128,75 @@ func TestPerformOperation(t *testing.T) {
 	}
 }
 
+func TestPerformOperation_Idempotent(t *testing.T) {
+	walletID := uuid.New()
+	idempotencyKey := uuid.New()
+
+	t.Run("routes to idempotent method when key provided", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		svc := mocks.NewMockWalletService(ctrl)
+		svc.EXPECT().
+			PerformOperationIdempotent(gomock.Any(), walletID, domain.OperationDeposit, int64(500), idempotencyKey).
+			Return(int64(1500), nil)
+
+		srv := newTestServer(t, svc)
+		defer srv.Close()
+
+		body := fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":500}`, walletID)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/wallet", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", idempotencyKey.String())
+
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("routes to regular method when no key", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		svc := mocks.NewMockWalletService(ctrl)
+		svc.EXPECT().
+			PerformOperation(gomock.Any(), walletID, domain.OperationDeposit, int64(500)).
+			Return(int64(1500), nil)
+
+		srv := newTestServer(t, svc)
+		defer srv.Close()
+
+		body := fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":500}`, walletID)
+		resp, err := srv.Client().Post(srv.URL+"/api/v1/wallet", "application/json", bytes.NewBufferString(body))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+
+	t.Run("invalid idempotency key uuid returns 400", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		svc := mocks.NewMockWalletService(ctrl)
+
+		srv := newTestServer(t, svc)
+		defer srv.Close()
+
+		body := fmt.Sprintf(`{"walletId":"%s","operationType":"DEPOSIT","amount":500}`, walletID)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/wallet", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "not-a-uuid")
+
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	})
+}
+
 func TestGetWallet(t *testing.T) {
 	walletID := uuid.New()
 
 	t.Run("success", func(t *testing.T) {
-		svc := &fakeService{
-			getFn: func(_ context.Context, id uuid.UUID) (int64, error) {
-				require.Equal(t, walletID, id)
-				return 2500, nil
-			},
-		}
+		ctrl := gomock.NewController(t)
+		svc := mocks.NewMockWalletService(ctrl)
+		svc.EXPECT().GetBalance(gomock.Any(), walletID).Return(int64(2500), nil)
+
 		srv := newTestServer(t, svc)
 		defer srv.Close()
 
@@ -156,11 +213,10 @@ func TestGetWallet(t *testing.T) {
 	})
 
 	t.Run("not found", func(t *testing.T) {
-		svc := &fakeService{
-			getFn: func(_ context.Context, _ uuid.UUID) (int64, error) {
-				return 0, domain.ErrWalletNotFound
-			},
-		}
+		ctrl := gomock.NewController(t)
+		svc := mocks.NewMockWalletService(ctrl)
+		svc.EXPECT().GetBalance(gomock.Any(), walletID).Return(int64(0), domain.ErrWalletNotFound)
+
 		srv := newTestServer(t, svc)
 		defer srv.Close()
 
@@ -176,7 +232,9 @@ func TestGetWallet(t *testing.T) {
 	})
 
 	t.Run("invalid uuid in path", func(t *testing.T) {
-		svc := &fakeService{}
+		ctrl := gomock.NewController(t)
+		svc := mocks.NewMockWalletService(ctrl)
+
 		srv := newTestServer(t, svc)
 		defer srv.Close()
 
@@ -189,11 +247,10 @@ func TestGetWallet(t *testing.T) {
 }
 
 func TestRequestIDPropagation(t *testing.T) {
-	svc := &fakeService{
-		getFn: func(_ context.Context, _ uuid.UUID) (int64, error) {
-			return 100, nil
-		},
-	}
+	ctrl := gomock.NewController(t)
+	svc := mocks.NewMockWalletService(ctrl)
+	svc.EXPECT().GetBalance(gomock.Any(), gomock.Any()).Return(int64(100), nil)
+
 	srv := newTestServer(t, svc)
 	defer srv.Close()
 
@@ -210,11 +267,10 @@ func TestRequestIDPropagation(t *testing.T) {
 }
 
 func TestRequestIDGenerated(t *testing.T) {
-	svc := &fakeService{
-		getFn: func(_ context.Context, _ uuid.UUID) (int64, error) {
-			return 100, nil
-		},
-	}
+	ctrl := gomock.NewController(t)
+	svc := mocks.NewMockWalletService(ctrl)
+	svc.EXPECT().GetBalance(gomock.Any(), gomock.Any()).Return(int64(100), nil)
+
 	srv := newTestServer(t, svc)
 	defer srv.Close()
 
@@ -222,6 +278,5 @@ func TestRequestIDGenerated(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
-	require.NotEmpty(t, resp.Header.Get("X-Request-Id"),
-		"server must generate X-Request-Id when client did not provide one")
+	require.NotEmpty(t, resp.Header.Get("X-Request-Id"))
 }
