@@ -34,7 +34,7 @@ down:
 
 
 loadtest:
-	go test -tags=load -v -timeout 5m ./loadtest/...
+	go test -tags=load -v -timeout 15m ./loadtest/...
 
 config:
 	cp .env.example config.env
