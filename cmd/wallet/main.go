@@ -62,7 +62,7 @@ func run(log *slog.Logger) error {
 		log.Info("storage mode: actor")
 	default:
 		svc = application.NewWalletService(repo)
-		log.Info("storage mode: classic")
+		log.Info("storage mode: default")
 	}
 
 	handler := transporthttp.NewHandler(svc)

@@ -8,7 +8,7 @@ import (
 )
 
 type App struct {
-	StorageMode string `env:"STORAGE_MODE" env-default:"classic"`
+	StorageMode string `env:"STORAGE_MODE" env-default:"default"`
 }
 
 type Config struct {

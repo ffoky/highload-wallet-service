@@ -365,14 +365,14 @@ func TestLoad_Actor_SingleWallet_UniqueKeys_1000RPS(t *testing.T) {
 		metrics.Rate, metrics.Latencies.P50, metrics.Latencies.P99)
 }
 
-func TestLoad_Actor_vs_Classic_Comparison(t *testing.T) {
+func TestLoad_Actor_vs_Default_Comparison(t *testing.T) {
 	const (
 		rate     = 300
 		duration = 15 * time.Second
 		amount   = 1
 	)
 
-	t.Run("classic", func(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
 		srv, pool := setupStack(t)
 		walletID := uuid.New()
 		seedWallet(t, pool, walletID, 0)
@@ -380,12 +380,12 @@ func TestLoad_Actor_vs_Classic_Comparison(t *testing.T) {
 		target := buildTarget(srv.URL, walletID, "DEPOSIT", amount)
 		metrics := runAttack(t,
 			vegeta.NewStaticTargeter(target),
-			rate, duration, "classic",
+			rate, duration, "default",
 			vegeta.Timeout(10*time.Second),
 			vegeta.Connections(200),
 			vegeta.MaxWorkers(500),
 		)
-		reportMetrics(t, "CLASSIC 300 RPS single wallet", &metrics)
+		reportMetrics(t, "DEFAULT 300 RPS single wallet", &metrics)
 	})
 
 	t.Run("actor", func(t *testing.T) {
