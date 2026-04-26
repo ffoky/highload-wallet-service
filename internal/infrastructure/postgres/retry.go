@@ -17,6 +17,9 @@ const (
 	jitterDenominator = 2
 )
 
+// isRetryable проверяет только ошибки:
+// 40001  конфликт при сериализации транзакций,
+// 40P01  взаимная блокировка транзакций
 func isRetryable(err error) bool {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
@@ -30,11 +33,10 @@ func isRetryable(err error) bool {
 	}
 }
 
+// withRetry это maxRetries retry with exponentialBackoff
 func withRetry[T any](ctx context.Context, fn func(ctx context.Context) (T, error)) (T, error) {
-	var (
-		result T
-		err    error
-	)
+	var result T
+	var err error
 	backoff := baseBackoff
 	for attempt := range maxRetries {
 		result, err = fn(ctx)
