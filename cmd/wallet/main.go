@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	"wallet/internal/infrastructure/actor"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -20,8 +21,8 @@ import (
 )
 
 const (
-	timeout         = 5
-	shutdownTimeout = 30
+	dbPingTimeout   = 5 * time.Second
+	shutdownTimeout = 30 * time.Second
 )
 
 func main() {
@@ -48,8 +49,23 @@ func run(log *slog.Logger) error {
 	defer pool.Close()
 
 	repo := postgres.NewWalletRepository(pool)
-	service := application.NewWalletService(repo)
-	handler := transporthttp.NewHandler(service)
+	ledgerRepo := postgres.NewLedgerRepository(pool)
+
+	var svc transporthttp.WalletService
+	var shutdownActor func(ctx context.Context) error
+
+	switch cfg.App.StorageMode {
+	case "actor":
+		registry := actor.NewRegistry(ledgerRepo, log)
+		svc = application.NewWalletActorService(registry)
+		shutdownActor = registry.Shutdown
+		log.Info("storage mode: actor")
+	default:
+		svc = application.NewWalletService(repo)
+		log.Info("storage mode: classic")
+	}
+
+	handler := transporthttp.NewHandler(svc)
 	router, err := transporthttp.NewRouter(handler, log, cfg.HTTP.RequestTimeout)
 	if err != nil {
 		return fmt.Errorf("create router: %w", err)
@@ -63,11 +79,11 @@ func run(log *slog.Logger) error {
 		IdleTimeout:  cfg.HTTP.IdleTimeout,
 	}
 
-	return serve(srv, log)
+	return serve(srv, log, shutdownActor)
 }
 
 func buildPool(cfg config.Postgres) (*pgxpool.Pool, error) {
-	poolCfg, err := pgxpool.ParseConfig(cfg.DSN())
+	poolCfg, err := pgxpool.ParseConfig(cfg.GetConnString())
 	if err != nil {
 		return nil, fmt.Errorf("parse pool config: %w", err)
 	}
@@ -78,7 +94,7 @@ func buildPool(cfg config.Postgres) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("create pool: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), dbPingTimeout)
 	defer cancel()
 
 	if err = pool.Ping(ctx); err != nil {
@@ -89,7 +105,7 @@ func buildPool(cfg config.Postgres) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-func serve(srv *http.Server, log *slog.Logger) error {
+func serve(srv *http.Server, log *slog.Logger, shutdownActor func(context.Context) error) error {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -109,11 +125,17 @@ func serve(srv *http.Server, log *slog.Logger) error {
 		log.Info("shutting down")
 		stop()
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			return fmt.Errorf("shutdown: %w", err)
+			return fmt.Errorf("shutdown server: %w", err)
+		}
+
+		if shutdownActor != nil {
+			if err := shutdownActor(shutdownCtx); err != nil {
+				log.Error("actor shutdown failed", slog.Any("err", err))
+			}
 		}
 
 		return <-errCh

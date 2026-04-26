@@ -7,9 +7,14 @@ import (
 	"github.com/ilyakaznacheev/cleanenv"
 )
 
+type App struct {
+	StorageMode string `env:"STORAGE_MODE" env-default:"classic"`
+}
+
 type Config struct {
 	HTTP     HTTP
 	Postgres Postgres
+	App      App
 }
 
 type HTTP struct {
@@ -30,7 +35,7 @@ type Postgres struct {
 	MaxConns int32  `env:"POSTGRES_MAX_CONNS" env-default:"25"`
 }
 
-func (p Postgres) DSN() string {
+func (p Postgres) GetConnString() string {
 	return fmt.Sprintf(
 		"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
 		p.Host, p.Port, p.User, p.Password, p.DB,
@@ -40,7 +45,9 @@ func (p Postgres) DSN() string {
 func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := cleanenv.ReadConfig(path, &cfg); err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
+		if err = cleanenv.ReadEnv(&cfg); err != nil {
+			return nil, fmt.Errorf("read config: %w", err)
+		}
 	}
 	return &cfg, nil
 }
