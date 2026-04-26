@@ -5,16 +5,17 @@ package load_test
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/require"
+	vegeta "github.com/tsenart/vegeta/v12/lib"
+	"net/http"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/stretchr/testify/require"
-	vegeta "github.com/tsenart/vegeta/v12/lib"
 )
 
 const (
@@ -273,4 +274,148 @@ func percentile(durations []time.Duration, p float64) time.Duration {
 	copy(sorted, durations)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 	return sorted[int(float64(len(sorted))*p)]
+}
+
+func TestLoad_Actor_SingleWallet_1000RPS(t *testing.T) {
+	const (
+		rate     = 1000
+		duration = 30 * time.Second
+		amount   = 1
+	)
+
+	srv, pool := setupStackActor(t)
+	walletID := uuid.New()
+	seedWallet(t, pool, walletID, 0)
+
+	stop := make(chan struct{})
+	startPoolMonitor(t, pool, stop)
+	defer close(stop)
+
+	idempotencyKey := uuid.New()
+	target := buildIdempotentTarget(srv.URL, walletID, "DEPOSIT", amount, idempotencyKey)
+
+	metrics := runAttack(t,
+		vegeta.NewStaticTargeter(target),
+		rate, duration, "actor-single-1k",
+		vegeta.Timeout(10*time.Second),
+		vegeta.Connections(500),
+		vegeta.MaxWorkers(2000),
+	)
+
+	reportMetrics(t, "ACTOR SINGLE WALLET 1000 RPS (same idempotency key)", &metrics)
+
+	actualBalance := fetchBalance(t, srv.URL, walletID)
+	require.Equal(t, int64(amount), actualBalance,
+		"with same Idempotency-Key all retries must be deduplicated — balance must equal exactly one deposit")
+
+	t.Logf("sent %d requests, balance=%d (dedup working: all retries collapsed to one)",
+		metrics.Requests, actualBalance)
+}
+
+func TestLoad_Actor_SingleWallet_UniqueKeys_1000RPS(t *testing.T) {
+	const (
+		rate     = 1000
+		duration = 30 * time.Second
+		amount   = 1
+	)
+
+	srv, pool := setupStackActor(t)
+	walletID := uuid.New()
+	seedWallet(t, pool, walletID, 0)
+
+	stop := make(chan struct{})
+	startPoolMonitor(t, pool, stop)
+	defer close(stop)
+
+	targeter := func(tgt *vegeta.Target) error {
+		body, _ := json.Marshal(map[string]any{
+			"walletId":      walletID,
+			"operationType": "DEPOSIT",
+			"amount":        amount,
+		})
+		tgt.Method = http.MethodPost
+		tgt.URL = srv.URL + "/api/v1/wallet"
+		tgt.Body = body
+		tgt.Header = http.Header{
+			"Content-Type":    []string{"application/json"},
+			"Idempotency-Key": []string{uuid.New().String()},
+		}
+		return nil
+	}
+
+	metrics := runAttack(t,
+		targeter,
+		rate, duration, "actor-single-unique-keys",
+		vegeta.Timeout(10*time.Second),
+		vegeta.Connections(500),
+		vegeta.MaxWorkers(2000),
+	)
+
+	reportMetrics(t, "ACTOR SINGLE WALLET 1000 RPS (unique keys)", &metrics)
+
+	assertNoServerErrors(t, &metrics)
+	require.GreaterOrEqual(t, metrics.Success, 0.99)
+
+	successCount := int64(metrics.StatusCodes["200"])
+	actualBalance := fetchBalance(t, srv.URL, walletID)
+	require.Equal(t, successCount*amount, actualBalance,
+		"each unique key = unique operation, balance must match success count")
+
+	t.Logf("actor throughput: %.0f RPS, p50=%s p99=%s",
+		metrics.Rate, metrics.Latencies.P50, metrics.Latencies.P99)
+}
+
+func TestLoad_Actor_vs_Classic_Comparison(t *testing.T) {
+	const (
+		rate     = 300
+		duration = 15 * time.Second
+		amount   = 1
+	)
+
+	t.Run("classic", func(t *testing.T) {
+		srv, pool := setupStack(t)
+		walletID := uuid.New()
+		seedWallet(t, pool, walletID, 0)
+
+		target := buildTarget(srv.URL, walletID, "DEPOSIT", amount)
+		metrics := runAttack(t,
+			vegeta.NewStaticTargeter(target),
+			rate, duration, "classic",
+			vegeta.Timeout(10*time.Second),
+			vegeta.Connections(200),
+			vegeta.MaxWorkers(500),
+		)
+		reportMetrics(t, "CLASSIC 300 RPS single wallet", &metrics)
+	})
+
+	t.Run("actor", func(t *testing.T) {
+		srv, pool := setupStackActor(t)
+		walletID := uuid.New()
+		seedWallet(t, pool, walletID, 0)
+
+		targeter := func(tgt *vegeta.Target) error {
+			body, _ := json.Marshal(map[string]any{
+				"walletId":      walletID,
+				"operationType": "DEPOSIT",
+				"amount":        amount,
+			})
+			tgt.Method = http.MethodPost
+			tgt.URL = srv.URL + "/api/v1/wallet"
+			tgt.Body = body
+			tgt.Header = http.Header{
+				"Content-Type":    []string{"application/json"},
+				"Idempotency-Key": []string{uuid.New().String()},
+			}
+			return nil
+		}
+
+		metrics := runAttack(t,
+			targeter,
+			rate, duration, "actor",
+			vegeta.Timeout(10*time.Second),
+			vegeta.Connections(200),
+			vegeta.MaxWorkers(500),
+		)
+		reportMetrics(t, "ACTOR 300 RPS single wallet", &metrics)
+	})
 }

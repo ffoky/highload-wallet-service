@@ -21,6 +21,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	vegeta "github.com/tsenart/vegeta/v12/lib"
+	"wallet/internal/infrastructure/actor"
 
 	"wallet/internal/application"
 	"wallet/internal/infrastructure/postgres"
@@ -195,6 +196,43 @@ func startPoolMonitor(t *testing.T, pool *pgxpool.Pool, stop <-chan struct{}) {
 			}
 		}
 	}()
+}
+
+func setupStackActor(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+
+	container, err := tcpostgres.Run(ctx,
+		"postgres:18-alpine",
+		tcpostgres.WithDatabase("wallets"),
+		tcpostgres.WithUsername("wallet"),
+		tcpostgres.WithPassword("wallet"),
+		tcpostgres.BasicWaitStrategies(),
+		testcontainers.WithCmd("postgres", "-c", "max_connections=300"),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+	pool := buildPool(t, ctx, container)
+	applySchema(t, ctx, pool)
+
+	ledgerRepo := postgres.NewLedgerRepository(pool)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	registry := actor.NewRegistry(ledgerRepo, log)
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = registry.Shutdown(shutdownCtx)
+	})
+
+	service := application.NewWalletActorService(registry)
+	handler := transporthttp.NewHandler(service)
+	router, err := transporthttp.NewRouter(handler, log, 10*time.Second)
+	require.NoError(t, err)
+
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+	return srv, pool
 }
 
 func buildIdempotentTarget(baseURL string, walletID uuid.UUID, op string, amount int64, key uuid.UUID) vegeta.Target {
