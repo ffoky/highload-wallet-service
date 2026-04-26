@@ -1,38 +1,95 @@
-# Highload-wallet-service 
+# Highload Wallet Service - Actor Mode
 
-Highload севрис для для работы с кошельком.
+Ветка с реализацией actor-модели для достижения 1000 RPS на один кошелёк.
+README.md в основной ветке  (`master`) описывает проблему и почему классический подход упирается в ~200 RPS.
+Взял идею [отсюда](https://biweekly-engineering.beehiiv.com/p/high-throughput-systems-how-to-handle-hot-rows-biweekly-engineering-episode-39-f057)
+Сам бы определенно не додумался, хотя думал про некий in memory cache и слышал про append-only БД.
+
+Буду рад обратной связи!
 
 ## Запуск
-1.Создать config.env из .env.example(скрыл его, так как env нельзя пушить в репо)
+
 ```shell
-make config
+STORAGE_MODE=default make up
+
+STORAGE_MODE=actor make up
 ```
 
-2. Запустить docker-compose
 ```shell
-make up
+make test        
+make loadtest    # нагрузочные тесты 
 ```
 
+## Суть идеи
 
-## С какими проблемами столкнулся?
-При тестировании 1000 RPS на один кошелёк 1000 запросов упираются в одну строку в БД в таблице wallets.
-Postgres берёт row-level exlusive lock, то есть эксклюзивную блокировку на строку, из-за которой все остальные транзакции встают в очередь.
-Это я увидел из результатов нагрузочных тестов.
-![img.png](/loadtest/results/img.png)
+Вместо конкурентных UPDATE в Postgres каждому часто-используемому кошельку выделяется
+отдельная горутина-актор. Операции выстраиваются в очередь через канал и применяются
+к балансу в памяти последовательно. В Postgres пишем батчами каждые 10ms.
 
-Можно проверить через 
-```shell
-make loadtest
+## Архитектура
+```
+internal/
+├── application/
+│   └── wallet_actor.go      - WalletActorService
+├── infrastructure/
+│   ├── actor/
+│   │   ├── wallet_actor.go  - горутина-актор, работа с операциями
+│   │   └── registry.go      - реестр акторов, создание/удаление
+│   └── postgres/
+│       └── ledger_repository.go - запись батчами в БД
+└── domain/
+└── ledger_entry.go      - запись об операции
 ```
 
-При этом при такой же распределенной нагрузке на несколько кошельков всё работает.
+**Переключение между режимами** через `STORAGE_MODE` в `config.env`.
+Handler и вся HTTP-обвязка не меняются - оба сервиса реализуют один интерфейс `WalletService`.
 
-## Неработающие решения
+## Схема БД
 
-1.Увеличение инстансов не поможет потому что один кошелёк будет на одном инстансе и проблема останется, шардирование тут тоже не подойдёт
-2.Kafka нет в стеке и она тут не поможет, потому что по ТЗ, как я понял нужно синхронное общение
+Добавлена таблица `ledger_entries` - append-only лог операций:
 
-## Варианты решения проблемы
-1.Append-only лог операций: у нас будут только insert'ы в БД
-2.Каждому такому кошельку будет выделен actor/go-worker in memory операции сериализуются на уровне приложения, батчем сбрасываются в БД
-3. 1 и 2 вместе
+```sql
+CREATE TABLE ledger_entries (
+    id              BIGSERIAL   PRIMARY KEY,
+    wallet_id       UUID        NOT NULL REFERENCES wallets(id),
+    amount          BIGINT      NOT NULL,
+    operation_type  TEXT        NOT NULL,
+    idempotency_key UUID        NOT NULL UNIQUE,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+`wallets.balance` остаётся - актор обновляет его при каждом flush как снапшот
+для быстрого `LoadBalance` при старте актора.
+
+Гибридный подход: **immutable event log + mutable projection**.
+
+## Результаты
+
+| Сценарий                             | RPS  | p50    | p99    | Success |
+|--------------------------------------|------|--------|--------|---------|
+| Default, 300 RPS, 1 wallet           | ~224 | 2.4s   | 3.4s   | 100%    |
+| Actor, 300 RPS, 1 wallet             | 300  | 5ms    | 41ms   | 100%    |
+| Actor, 1000 RPS, 1 wallet (same key) | 1000 | 0.6ms  | 1.3ms  | 100%    |
+| Actor, 1000 RPS, 1 wallet (unique)   | 1000 | 5ms    | 75ms   | 100%    |
+
+**p50 улучшился в 480 раз** при той же нагрузке (2.4s -> 5ms).
+
+Пул коннектов при actor-режиме:
+[POOL] total=11 acquired=1 idle=10   ← используется 1 коннект из 11
+
+Против default при перегрузке:
+[POOL] total=50 acquired=50 idle=0   ← пул полностью исчерпан
+
+## Минусы 
+
+Между ответом клиенту и записью в БД существует окно ~10ms.
+При падении процесса операции в этом окне теряются.
+Ну и неочевидная идея и сложная реализация
+
+## Источники
+
+- [Hot rows в PostgreSQL](https://biweekly-engineering.beehiiv.com/p/high-throughput-systems-how-to-handle-hot-rows-biweekly-engineering-episode-39-f057)
+- [Mechanical Sympathy - single-writer principle](https://martinfowler.com/articles/mechanical-sympathy-principles.html)
+- [Append-only event tables](https://cursa.app/en/page/modeling-append-only-event-tables-in-postgresql)
+- [Idempotency keys](https://brandur.org/idempotency-keys)
