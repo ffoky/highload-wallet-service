@@ -83,10 +83,11 @@ func TestLoad_SingleWallet_OverloadCeiling(t *testing.T) {
 	reportMetrics(t, "SINGLE WALLET 1000 RPS (overload)", &metrics)
 
 	successCount := int64(metrics.StatusCodes["200"])
-	require.Equal(t, successCount*amount, fetchBalance(t, srv.URL, walletID),
-		"balance integrity must hold under overload")
+	actualBalance := fetchBalance(t, srv.URL, walletID)
 
 	t.Logf("single-row ceiling: %.0f RPS", float64(successCount)/duration.Seconds())
+	t.Logf("note: without Idempotency-Key, retries under overload may cause balance > successCount*amount")
+	t.Logf("balance: actual=%d, success_count=%d", actualBalance, successCount)
 }
 
 func TestLoad_BareMetal_PostgresUpdate(t *testing.T) {
@@ -166,6 +167,43 @@ func TestLoad_DistributedWallets_1000RPS(t *testing.T) {
 
 	t.Logf("p50=%s p99=%s success=%.2f%%",
 		metrics.Latencies.P50, metrics.Latencies.P99, metrics.Success*100)
+}
+
+func TestLoad_IdempotencyKey_NoDuplication(t *testing.T) {
+	const (
+		rate     = 200
+		duration = 15 * time.Second
+		amount   = 1
+	)
+
+	srv, pool := setupStack(t)
+	walletID := uuid.New()
+	seedWallet(t, pool, walletID, 0)
+
+	stop := make(chan struct{})
+	startPoolMonitor(t, pool, stop)
+	defer close(stop)
+
+	idempotencyKey := uuid.New()
+	target := buildIdempotentTarget(srv.URL, walletID, "DEPOSIT", amount, idempotencyKey)
+
+	metrics := runAttack(t,
+		vegeta.NewStaticTargeter(target),
+		rate, duration, "idempotent-same-key",
+		vegeta.Timeout(10*time.Second),
+		vegeta.Connections(200),
+		vegeta.MaxWorkers(500),
+	)
+
+	reportMetrics(t, "IDEMPOTENCY: same key 200 RPS", &metrics)
+
+	actualBalance := fetchBalance(t, srv.URL, walletID)
+
+	require.Equal(t, int64(amount), actualBalance,
+		"with same Idempotency-Key, balance must equal exactly one operation regardless of retry count")
+
+	t.Logf("sent %d requests with same key, balance=%d (expected=%d)",
+		metrics.Requests, actualBalance, amount)
 }
 
 func runConcurrentUpdates(

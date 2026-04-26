@@ -10,8 +10,11 @@ import (
 	"wallet/internal/transport/http/openapi"
 )
 
+//go:generate mockgen -source=handler.go -destination=mocks/wallet_service_mock.go -package=mocks
+
 type WalletService interface {
 	PerformOperation(ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64) (int64, error)
+	PerformOperationIdempotent(ctx context.Context, id uuid.UUID, op domain.OperationType, amount int64, key uuid.UUID) (int64, error)
 	GetBalance(ctx context.Context, id uuid.UUID) (int64, error)
 }
 
@@ -29,12 +32,31 @@ func (h *Handler) PerformOperation(
 	ctx context.Context,
 	req openapi.PerformOperationRequestObject,
 ) (openapi.PerformOperationResponseObject, error) {
-	balance, err := h.service.PerformOperation(
-		ctx,
-		req.Body.WalletId,
-		domain.OperationType(req.Body.OperationType),
-		req.Body.Amount,
+	idempotencyHeader := req.Params.IdempotencyKey
+
+	var (
+		balance int64
+		err     error
 	)
+
+	if idempotencyHeader != nil {
+		key := *idempotencyHeader
+		balance, err = h.service.PerformOperationIdempotent(
+			ctx,
+			req.Body.WalletId,
+			domain.OperationType(req.Body.OperationType),
+			req.Body.Amount,
+			key,
+		)
+	} else {
+		balance, err = h.service.PerformOperation(
+			ctx,
+			req.Body.WalletId,
+			domain.OperationType(req.Body.OperationType),
+			req.Body.Amount,
+		)
+	}
+
 	if err != nil {
 		return mapOperationError(err)
 	}

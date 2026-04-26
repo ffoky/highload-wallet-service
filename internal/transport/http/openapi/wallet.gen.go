@@ -71,6 +71,12 @@ type NotFound = ErrorResponse
 // UnprocessableEntity defines model for UnprocessableEntity.
 type UnprocessableEntity = ErrorResponse
 
+// PerformOperationParams defines parameters for PerformOperation.
+type PerformOperationParams struct {
+	// IdempotencyKey UUID для идемпотентности. Повторный запрос с тем же ключом вернёт кэшированный ответ.
+	IdempotencyKey *openapi_types.UUID `json:"Idempotency-Key,omitempty"`
+}
+
 // PerformOperationJSONRequestBody defines body for PerformOperation for application/json ContentType.
 type PerformOperationJSONRequestBody = OperationRequest
 
@@ -78,7 +84,7 @@ type PerformOperationJSONRequestBody = OperationRequest
 type ServerInterface interface {
 	// Выполнить операцию над кошельком
 	// (POST /api/v1/wallet)
-	PerformOperation(w http.ResponseWriter, r *http.Request)
+	PerformOperation(w http.ResponseWriter, r *http.Request, params PerformOperationParams)
 	// Получить баланс кошелька
 	// (GET /api/v1/wallets/{walletId})
 	GetWallet(w http.ResponseWriter, r *http.Request, walletId openapi_types.UUID)
@@ -90,7 +96,7 @@ type Unimplemented struct{}
 
 // Выполнить операцию над кошельком
 // (POST /api/v1/wallet)
-func (_ Unimplemented) PerformOperation(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) PerformOperation(w http.ResponseWriter, r *http.Request, params PerformOperationParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -112,8 +118,34 @@ type MiddlewareFunc func(http.Handler) http.Handler
 // PerformOperation operation middleware
 func (siw *ServerInterfaceWrapper) PerformOperation(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params PerformOperationParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey openapi_types.UUID
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: "uuid"})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = &IdempotencyKey
+
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.PerformOperation(w, r)
+		siw.Handler.PerformOperation(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -278,7 +310,8 @@ type NotFoundJSONResponse ErrorResponse
 type UnprocessableEntityJSONResponse ErrorResponse
 
 type PerformOperationRequestObject struct {
-	Body *PerformOperationJSONRequestBody
+	Params PerformOperationParams
+	Body   *PerformOperationJSONRequestBody
 }
 
 type PerformOperationResponseObject interface {
@@ -398,8 +431,10 @@ type strictHandler struct {
 }
 
 // PerformOperation operation middleware
-func (sh *strictHandler) PerformOperation(w http.ResponseWriter, r *http.Request) {
+func (sh *strictHandler) PerformOperation(w http.ResponseWriter, r *http.Request, params PerformOperationParams) {
 	var request PerformOperationRequestObject
+
+	request.Params = params
 
 	var body PerformOperationJSONRequestBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -457,20 +492,22 @@ func (sh *strictHandler) GetWallet(w http.ResponseWriter, r *http.Request, walle
 // Base64 encoded, gzipped, json marshaled Swagger object
 var swaggerSpec = []string{
 
-	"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",
+	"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",
+	"8yoUe8XfAQAA//+cRytpogoAAA==",
 }
 
 // GetSwagger returns the content of the embedded swagger specification file

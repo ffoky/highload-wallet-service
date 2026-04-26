@@ -56,6 +56,21 @@ func (mr *MockWalletRepositoryMockRecorder) Deposit(ctx, id, amount any) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Deposit", reflect.TypeOf((*MockWalletRepository)(nil).Deposit), ctx, id, amount)
 }
 
+// DepositIdempotent mocks base method.
+func (m *MockWalletRepository) DepositIdempotent(ctx context.Context, id uuid.UUID, amount int64, key uuid.UUID) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DepositIdempotent", ctx, id, amount, key)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DepositIdempotent indicates an expected call of DepositIdempotent.
+func (mr *MockWalletRepositoryMockRecorder) DepositIdempotent(ctx, id, amount, key any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DepositIdempotent", reflect.TypeOf((*MockWalletRepository)(nil).DepositIdempotent), ctx, id, amount, key)
+}
+
 // GetBalance mocks base method.
 func (m *MockWalletRepository) GetBalance(ctx context.Context, id uuid.UUID) (int64, error) {
 	m.ctrl.T.Helper()
@@ -84,4 +99,19 @@ func (m *MockWalletRepository) Withdraw(ctx context.Context, id uuid.UUID, amoun
 func (mr *MockWalletRepositoryMockRecorder) Withdraw(ctx, id, amount any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Withdraw", reflect.TypeOf((*MockWalletRepository)(nil).Withdraw), ctx, id, amount)
+}
+
+// WithdrawIdempotent mocks base method.
+func (m *MockWalletRepository) WithdrawIdempotent(ctx context.Context, id uuid.UUID, amount int64, key uuid.UUID) (int64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WithdrawIdempotent", ctx, id, amount, key)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// WithdrawIdempotent indicates an expected call of WithdrawIdempotent.
+func (mr *MockWalletRepositoryMockRecorder) WithdrawIdempotent(ctx, id, amount, key any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WithdrawIdempotent", reflect.TypeOf((*MockWalletRepository)(nil).WithdrawIdempotent), ctx, id, amount, key)
 }

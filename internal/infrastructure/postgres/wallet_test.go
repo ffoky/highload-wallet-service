@@ -243,6 +243,98 @@ func TestWalletRepository_ConcurrentMixedOperations(t *testing.T) {
 		deposits, withdrawals, finalBalance, expectedMin, expectedMax)
 }
 
+func TestWalletRepository_DepositIdempotent(t *testing.T) {
+	pool := setupPostgres(t)
+	repo := postgres.NewWalletRepository(pool)
+	ctx := context.Background()
+
+	t.Run("first call executes operation", func(t *testing.T) {
+		id := uuid.New()
+		key := uuid.New()
+		seedWallet(t, pool, id, 1000)
+
+		balance, err := repo.DepositIdempotent(ctx, id, 500, key)
+		require.NoError(t, err)
+		require.Equal(t, int64(1500), balance)
+	})
+
+	t.Run("second call with same key returns cached result", func(t *testing.T) {
+		id := uuid.New()
+		key := uuid.New()
+		seedWallet(t, pool, id, 1000)
+
+		balance1, err := repo.DepositIdempotent(ctx, id, 500, key)
+		require.NoError(t, err)
+		require.Equal(t, int64(1500), balance1)
+
+		balance2, err := repo.DepositIdempotent(ctx, id, 500, key)
+		require.ErrorIs(t, err, domain.ErrDuplicateOperation)
+		require.Equal(t, int64(1500), balance2)
+
+		actualBalance, err := repo.GetBalance(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, int64(1500), actualBalance, "balance must not change on duplicate")
+	})
+
+	t.Run("different keys execute independently", func(t *testing.T) {
+		id := uuid.New()
+		seedWallet(t, pool, id, 0)
+
+		_, err := repo.DepositIdempotent(ctx, id, 100, uuid.New())
+		require.NoError(t, err)
+
+		_, err = repo.DepositIdempotent(ctx, id, 200, uuid.New())
+		require.NoError(t, err)
+
+		balance, err := repo.GetBalance(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, int64(300), balance)
+	})
+}
+
+func TestWalletRepository_ConcurrentIdempotentDeposit(t *testing.T) {
+	pool := setupPostgres(t)
+	repo := postgres.NewWalletRepository(pool)
+	ctx := context.Background()
+
+	const concurrency = 100
+	id := uuid.New()
+	key := uuid.New()
+	seedWallet(t, pool, id, 0)
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	successes := atomic.Int64{}
+	duplicates := atomic.Int64{}
+
+	for range concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := repo.DepositIdempotent(ctx, id, 100, key)
+			switch {
+			case err == nil:
+				successes.Add(1)
+			case errors.Is(err, domain.ErrDuplicateOperation):
+				duplicates.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	balance, err := repo.GetBalance(ctx, id)
+	require.NoError(t, err)
+
+	require.Equal(t, int64(1), successes.Load(), "exactly one operation must succeed")
+	require.Equal(t, int64(concurrency-1), duplicates.Load(), "rest must be duplicates")
+	require.Equal(t, int64(100), balance, "balance must reflect exactly one deposit")
+}
+
 func generatedTests() error {
 	return errors.New("anchor for future test helpers")
 }
