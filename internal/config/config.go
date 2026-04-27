@@ -40,7 +40,9 @@ func (p Postgres) DSN() string {
 func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := cleanenv.ReadConfig(path, &cfg); err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
+		if err = cleanenv.ReadEnv(&cfg); err != nil {
+			return nil, fmt.Errorf("read config: %w", err)
+		}
 	}
 	return &cfg, nil
 }
