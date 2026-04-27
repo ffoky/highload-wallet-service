@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	timeout         = 5
-	shutdownTimeout = 30
+	dbPingTimeout   = 5 * time.Second
+	shutdownTimeout = 30 * time.Second
 )
 
 func main() {
@@ -78,7 +78,7 @@ func buildPool(cfg config.Postgres) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("create pool: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), dbPingTimeout)
 	defer cancel()
 
 	if err = pool.Ping(ctx); err != nil {
@@ -109,7 +109,7 @@ func serve(srv *http.Server, log *slog.Logger) error {
 		log.Info("shutting down")
 		stop()
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 
 		if err := srv.Shutdown(shutdownCtx); err != nil {

@@ -10,22 +10,25 @@ import (
 	"wallet/internal/domain"
 )
 
-type WalletService struct {
+type WalletServiceImpl struct {
 	repo WalletRepository
 }
 
-func NewWalletService(repo WalletRepository) *WalletService {
-	return &WalletService{repo: repo}
+func NewWalletService(repo WalletRepository) *WalletServiceImpl {
+	return &WalletServiceImpl{repo: repo}
 }
 
-func (s *WalletService) PerformOperation(
+func (s *WalletServiceImpl) PerformOperation(
 	ctx context.Context,
 	id uuid.UUID,
 	op domain.OperationType,
 	amount int64,
 ) (int64, error) {
-	if amount <= 0 {
-		return 0, domain.ErrInvalidAmount
+	if err := domain.ValidateAmount(amount); err != nil {
+		return 0, fmt.Errorf("validate amount: %w", err)
+	}
+	if err := op.Validate(); err != nil {
+		return 0, fmt.Errorf("validate: %w", err)
 	}
 
 	switch op {
@@ -46,23 +49,26 @@ func (s *WalletService) PerformOperation(
 	}
 }
 
-func (s *WalletService) GetBalance(ctx context.Context, id uuid.UUID) (int64, error) {
+func (s *WalletServiceImpl) GetBalance(ctx context.Context, id uuid.UUID) (int64, error) {
 	balance, err := s.repo.GetBalance(ctx, id)
 	if err != nil {
-		return -1, fmt.Errorf("get balance: %w", err)
+		return 0, fmt.Errorf("get balance: %w", err)
 	}
 	return balance, nil
 }
 
-func (s *WalletService) PerformOperationIdempotent(
+func (s *WalletServiceImpl) PerformOperationIdempotent(
 	ctx context.Context,
 	id uuid.UUID,
 	op domain.OperationType,
 	amount int64,
 	idempotencyKey uuid.UUID,
 ) (int64, error) {
-	if amount <= 0 {
-		return 0, domain.ErrInvalidAmount
+	if err := domain.ValidateAmount(amount); err != nil {
+		return 0, fmt.Errorf("validate amount: %w", err)
+	}
+	if err := op.Validate(); err != nil {
+		return 0, fmt.Errorf("validate: %w", err)
 	}
 
 	switch op {
@@ -71,6 +77,8 @@ func (s *WalletService) PerformOperationIdempotent(
 		if err != nil && !errors.Is(err, domain.ErrDuplicateOperation) {
 			return 0, fmt.Errorf("deposit idempotent: %w", err)
 		}
+		// ErrDuplicateOperation специально не пробрасываем наверх.
+		// Повторный запрос с тем же Idemp-Key возвращает тот же баланс и код 200.
 		return balance, nil
 	case domain.OperationWithdraw:
 		balance, err := s.repo.WithdrawIdempotent(ctx, id, amount, idempotencyKey)
