@@ -1,13 +1,19 @@
 # Highload Wallet Service - Actor Mode
 
 Ветка с реализацией actor-модели для достижения 1000 RPS на один кошелёк.
-README.md в основной ветке  (`master`) описывает проблему и почему классический подход упирается в ~200 RPS.
-Взял идею [отсюда](https://biweekly-engineering.beehiiv.com/p/high-throughput-systems-how-to-handle-hot-rows-biweekly-engineering-episode-39-f057)
-Сам бы определенно не додумался, хотя думал про некий in memory cache и слышал про append-only БД.
+README в основной ветке (`master`) описывает проблему и почему классический подход упирается в ~200 RPS.
+
+Такое я реализовывал впервые. Идею взял [отсюда](https://biweekly-engineering.beehiiv.com/p/high-throughput-systems-how-to-handle-hot-rows-biweekly-engineering-episode-39-f057) —
+сам бы не додумался, хотя думал в сторону in-memory кэша и слышал про append-only подход.
+Долго отлаживал, изучал как это работает изнутри, и вот к какому результату пришёл.
+Не заявляю что решение идеальное, но нагрузочные тесты показывают что оно рабочее.
 
 Буду рад обратной связи!
 
+
 ## Запуск
+
+Миграции запустятся сами если запустить docker compose 
 
 ```shell
 STORAGE_MODE=default make up
@@ -42,7 +48,6 @@ internal/
 ```
 
 **Переключение между режимами** через `STORAGE_MODE` в `config.env`.
-Handler и вся HTTP-обвязка не меняются - оба сервиса реализуют один интерфейс `WalletService`.
 
 ## Схема БД
 
@@ -59,10 +64,13 @@ CREATE TABLE ledger_entries (
 );
 ```
 
+Нужна для защиты от дублей при retry flush: если актор упадёт и при рестарте 
+попытается отправить тот же батч повтроно, idemptotency key не допустит дубли.
+А так же история операция благодаря этой таблице сохраняется.
+
 `wallets.balance` остаётся - актор обновляет его при каждом flush как снапшот
 для быстрого `LoadBalance` при старте актора.
 
-Гибридный подход: **immutable event log + mutable projection**.
 
 ## Результаты
 
@@ -76,10 +84,10 @@ CREATE TABLE ledger_entries (
 **p50 улучшился в 480 раз** при той же нагрузке (2.4s -> 5ms).
 
 Пул коннектов при actor-режиме:
-[POOL] total=11 acquired=1 idle=10   ← используется 1 коннект из 11
+[POOL] total=11 acquired=1 idle=10   <- используется 1 коннект из 11
 
 Против default при перегрузке:
-[POOL] total=50 acquired=50 idle=0   ← пул полностью исчерпан
+[POOL] total=50 acquired=50 idle=0   <- пул полностью исчерпан
 
 ## Минусы 
 
