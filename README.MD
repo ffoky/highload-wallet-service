@@ -108,4 +108,4 @@ Postgres берёт row-level exclusive lock, то есть эксклюзивн
 3. **1 и 2 вместе**: actor держит баланс в памяти, пишет в append-only
    бд батчами, обновляет `wallets` для быстрого чтения.
 
-Результаты в ветке `feature/1000-real-RPS`.
+Результаты в ветке [`feature/1000-real-RPS`](https://github.com/ffoky/highload-wallet-service/tree/feature/1000-real-RPS).
